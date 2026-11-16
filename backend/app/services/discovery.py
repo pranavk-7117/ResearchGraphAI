@@ -52,17 +52,18 @@ class DiscoveryService:
 
         prompt = (
             f"You are a research librarian. Given the user's research topic '{topic}', "
-            "generate 3 to 4 distinct academic keyword search queries to retrieve comprehensive, "
-            "foundational, and recent literature from scholarly databases. "
+            "generate 2 to 3 distinct concise academic keyword search queries (3 to 6 words each) "
+            "to retrieve relevant literature from scholarly databases. "
+            "Do NOT include boolean operators like AND/OR, quotes, or date ranges. "
             "Output strictly one search query per line with no numbers, bullets, or commentary."
         )
         try:
             res = self.llm.complete(prompt)
-            queries = [q.strip() for q in res.splitlines() if q.strip()]
-            valid = [q for q in queries if len(q) > 3][:4]
+            queries = [q.strip().replace('"', "") for q in res.splitlines() if q.strip()]
+            valid = [q for q in queries if len(q) > 3][:3]
             if topic not in valid:
                 valid.insert(0, topic)
-            return valid
+            return valid[:3]
         except Exception:
             return [topic]
 
@@ -76,11 +77,14 @@ class DiscoveryService:
         year_max: int | None = None,
         oa_only: bool = False,
         ranking_mode: str = "balanced",
+        progress_callback: Any = None,
     ) -> list[models.ProjectPaper]:
         """
         Main discovery entry point: searches sources, deduplicates, ranks candidates,
         and saves candidate records in project_papers.
         """
+        if progress_callback:
+            progress_callback(0.25, "expanding_search_queries")
         queries = self.expand_topic_queries(topic)
 
         # Update project filters and expanded queries
@@ -97,12 +101,15 @@ class DiscoveryService:
             project.filters = current_filters
             db.commit()
 
+        if progress_callback:
+            progress_callback(0.40, "querying_academic_databases")
+
         raw_candidates: list[RawCandidatePaper] = []
         per_query_limit = max(10, limit // len(queries) + 5)
 
-        # Fast parallel candidate retrieval across sources (bounded workers to prevent thread stack memory spikes on Render 512MB)
+        # Fast parallel candidate retrieval across sources (I/O bound, 9 concurrent threads)
         tasks = []
-        with ThreadPoolExecutor(max_workers=min(3, len(queries))) as executor:
+        with ThreadPoolExecutor(max_workers=min(9, len(queries) * 3)) as executor:
             for q in queries:
                 tasks.append(executor.submit(self.openalex.search, q, limit=per_query_limit, year_min=year_min, year_max=year_max, oa_only=oa_only))
                 tasks.append(executor.submit(self.semantic_scholar.search, q, limit=per_query_limit, year_min=year_min, year_max=year_max, oa_only=oa_only))
@@ -117,12 +124,18 @@ class DiscoveryService:
                     continue
 
         # 1. Deduplicate
+        if progress_callback:
+            progress_callback(0.65, "deduplicating_candidates")
         deduped = self._deduplicate_candidates(raw_candidates)
 
         # 2. Embed and Rank
+        if progress_callback:
+            progress_callback(0.80, "ranking_by_semantic_relevance")
         ranked = self._rank_candidates(deduped, topic=topic, mode=ranking_mode, limit=limit)
 
         # 3. Upsert global papers and project_papers
+        if progress_callback:
+            progress_callback(0.95, "saving_candidates")
         results = self._persist_candidates(db, project_id, ranked)
         return results
 
@@ -271,17 +284,36 @@ class DiscoveryService:
         project_id: int,
         ranked: list[tuple[RawCandidatePaper, float, dict[str, Any]]],
     ) -> list[models.ProjectPaper]:
+        if not ranked:
+            return []
+
         persisted_entries: list[models.ProjectPaper] = []
 
+        # 1. Batch-fetch existing papers by DOI and title_hash to avoid N+1 remote round-trips
+        dois = [cand.doi.strip() for cand, _, _ in ranked if cand.doi]
+        thashes = [hash_title(cand.title) for cand, _, _ in ranked]
+
+        existing_by_doi: dict[str, models.Paper] = {}
+        if dois:
+            for p in db.query(models.Paper).filter(models.Paper.doi.in_(dois)).all():
+                if p.doi:
+                    existing_by_doi[p.doi.lower()] = p
+
+        existing_by_hash: dict[str, models.Paper] = {}
+        if thashes:
+            for p in db.query(models.Paper).filter(models.Paper.title_hash.in_(thashes)).all():
+                if p.title_hash:
+                    existing_by_hash[p.title_hash] = p
+
+        # 2. Resolve or insert Papers
+        paper_map: list[tuple[RawCandidatePaper, models.Paper, float, dict[str, Any], int]] = []
         for rank_idx, (cand, score, components) in enumerate(ranked, start=1):
             thash = hash_title(cand.title)
-
-            # Find or create Paper
             paper = None
-            if cand.doi:
-                paper = db.query(models.Paper).filter(models.Paper.doi == cand.doi).first()
-            if not paper:
-                paper = db.query(models.Paper).filter(models.Paper.title_hash == thash).first()
+            if cand.doi and cand.doi.lower() in existing_by_doi:
+                paper = existing_by_doi[cand.doi.lower()]
+            elif thash in existing_by_hash:
+                paper = existing_by_hash[thash]
 
             if not paper:
                 paper = models.Paper(
@@ -307,18 +339,29 @@ class DiscoveryService:
                 )
                 db.add(paper)
                 db.flush()
+                if cand.doi:
+                    existing_by_doi[cand.doi.lower()] = paper
+                existing_by_hash[thash] = paper
 
-            # Find or create ProjectPaper
-            project_paper = (
-                db.query(models.ProjectPaper)
-                .filter(
-                    models.ProjectPaper.project_id == project_id,
-                    models.ProjectPaper.paper_id == paper.id,
-                )
-                .first()
+            paper_map.append((cand, paper, score, components, rank_idx))
+
+        # 3. Batch-fetch existing ProjectPaper records in 1 query
+        paper_ids = [p.id for _, p, _, _, _ in paper_map]
+        existing_pps: dict[int, models.ProjectPaper] = {
+            pp.paper_id: pp
+            for pp in db.query(models.ProjectPaper)
+            .filter(
+                models.ProjectPaper.project_id == project_id,
+                models.ProjectPaper.paper_id.in_(paper_ids),
             )
+            .all()
+        }
 
+        # 4. Upsert ProjectPaper records
+        for cand, paper, score, components, rank_idx in paper_map:
             cand_sources = sorted(set(cand.sources or ([cand.source] if cand.source else [])))
+            project_paper = existing_pps.get(paper.id)
+
             if not project_paper:
                 project_paper = models.ProjectPaper(
                     project_id=project_id,
@@ -338,27 +381,28 @@ class DiscoveryService:
                 project_paper.score_components = components
                 project_paper.sources = sorted(set(project_paper.sources or []) | set(cand_sources))
 
-            # Store raw references if available
+            persisted_entries.append(project_paper)
+
+        # 5. Batch-fetch and insert raw references without N*M sequential queries
+        existing_refs: set[tuple[int, str]] = set(
+            db.query(models.PaperReference.citing_paper_id, models.PaperReference.raw_reference)
+            .filter(models.PaperReference.citing_paper_id.in_(paper_ids))
+            .all()
+        )
+
+        for cand, paper, _, _, _ in paper_map:
             for ref in cand.raw_references[:20]:
-                existing_ref = (
-                    db.query(models.PaperReference)
-                    .filter(
-                        models.PaperReference.citing_paper_id == paper.id,
-                        models.PaperReference.raw_reference == str(ref),
-                    )
-                    .first()
-                )
-                if not existing_ref:
+                ref_str = str(ref)
+                if (paper.id, ref_str) not in existing_refs:
                     db.add(
                         models.PaperReference(
                             citing_paper_id=paper.id,
-                            raw_reference=str(ref),
+                            raw_reference=ref_str,
                             source="api",
                             resolved=False,
                         )
                     )
-
-            persisted_entries.append(project_paper)
+                    existing_refs.add((paper.id, ref_str))
 
         db.commit()
         return persisted_entries

@@ -54,17 +54,19 @@ class OpenAlexClient(AcademicSourceClient):
         if filters:
             params["filter"] = ",".join(filters)
 
-        retries = 3
-        backoff = 1.0
+        retries = 2
+        backoff = 0.5
         data: dict[str, Any] = {}
 
         for attempt in range(retries):
             try:
-                with httpx.Client(timeout=15.0) as client:
+                with httpx.Client(timeout=8.0) as client:
                     resp = client.get(self.BASE_URL, params=params)
                     if resp.status_code == 429:
+                        if attempt == retries - 1:
+                            return []
                         retry_after = float(resp.headers.get("Retry-After", backoff))
-                        time.sleep(retry_after)
+                        time.sleep(min(2.0, retry_after))
                         backoff *= 2
                         continue
                     resp.raise_for_status()

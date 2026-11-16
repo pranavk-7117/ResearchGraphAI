@@ -34,15 +34,18 @@ class ArxivClient(AcademicSourceClient):
             "sortOrder": "descending",
         }
 
-        retries = 3
-        backoff = 1.0
+        # Fast-fail and bounded retries to prevent blocking discovery queue on 429
+        retries = 2
+        backoff = 0.5
         xml_content = ""
 
         for attempt in range(retries):
             try:
-                with httpx.Client(timeout=15.0) as client:
+                with httpx.Client(timeout=6.0) as client:
                     resp = client.get(self.BASE_URL, params=params)
                     if resp.status_code == 429:
+                        if attempt == retries - 1:
+                            return []
                         time.sleep(backoff)
                         backoff *= 2
                         continue

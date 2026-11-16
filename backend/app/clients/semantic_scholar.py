@@ -45,17 +45,19 @@ class SemanticScholarClient(AcademicSourceClient):
         if self.api_key:
             headers["x-api-key"] = self.api_key
 
-        retries = 3
-        backoff = 1.0
+        # Bounded retries and fast-fail on 429 when unauthenticated to avoid blocking discovery
+        retries = 2 if self.api_key else 1
+        backoff = 0.5
         data: dict[str, Any] = {}
 
         for attempt in range(retries):
             try:
-                with httpx.Client(timeout=15.0) as client:
+                with httpx.Client(timeout=6.0) as client:
                     resp = client.get(self.BASE_URL, params=params, headers=headers)
                     if resp.status_code == 429:
-                        retry_after = float(resp.headers.get("Retry-After", backoff))
-                        time.sleep(retry_after)
+                        if not self.api_key or attempt == retries - 1:
+                            return []
+                        time.sleep(backoff)
                         backoff *= 2
                         continue
                     resp.raise_for_status()

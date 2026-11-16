@@ -134,9 +134,15 @@ class JobService:
             return
 
         job.status = "discovering"
-        job.stage = "fetching_academic_candidates"
+        job.stage = "expanding_search_queries"
         job.progress = 0.2
         db.commit()
+
+        def update_discovery_progress(prog: float, stage_name: str) -> None:
+            job.status = "discovering"
+            job.stage = stage_name
+            job.progress = round(prog, 2)
+            db.commit()
 
         discovery = DiscoveryService()
         filters = project.filters or {}
@@ -155,6 +161,7 @@ class JobService:
             year_max=year_max,
             oa_only=oa_only,
             ranking_mode=ranking_mode,
+            progress_callback=update_discovery_progress,
         )
 
         job.status = "completed"
