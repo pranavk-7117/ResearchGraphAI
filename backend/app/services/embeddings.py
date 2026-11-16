@@ -38,12 +38,14 @@ class OnnxMiniLMEmbedder:
             mdl_path = hf_hub_download(repo_id, "onnx/model.onnx")
 
         self.tokenizer = Tokenizer.from_file(tok_path)
-        self.tokenizer.enable_truncation(max_length=256)
+        self.tokenizer.enable_truncation(max_length=128)
         self.tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         try:
             self.session = ort.InferenceSession(mdl_path, sess_options=opts, providers=["CPUExecutionProvider"])
         except Exception:
@@ -51,9 +53,11 @@ class OnnxMiniLMEmbedder:
             self.session = ort.InferenceSession(mdl_path, sess_options=opts, providers=["CPUExecutionProvider"])
         self.input_names = {inp.name for inp in self.session.get_inputs()}
 
-    def encode(self, texts: list[str], batch_size: int = 16) -> np.ndarray:
+    def encode(self, texts: list[str], batch_size: int = 8) -> np.ndarray:
         if not texts:
             return np.zeros((0, EMBED_DIM), dtype=np.float32)
+
+        import gc
 
         all_vecs: list[np.ndarray] = []
         for start in range(0, len(texts), batch_size):
@@ -76,7 +80,12 @@ class OnnxMiniLMEmbedder:
             norms = np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-9, None)
             all_vecs.append((pooled / norms).astype(np.float32))
 
-        return np.vstack(all_vecs)
+            del encs, input_ids, attention_mask, feed, token_emb, mask_exp, summed, counts, pooled, norms
+            gc.collect()
+
+        res = np.vstack(all_vecs)
+        gc.collect()
+        return res
 
 
 def get_onnx_embedder() -> OnnxMiniLMEmbedder | None:
@@ -142,8 +151,12 @@ class EmbeddingService:
         if os.getenv("EMBEDDING_BACKEND", "onnx").lower() != "sentence_transformers":
             onnx_emb = get_onnx_embedder()
             if onnx_emb is not None:
-                truncated = [t[:4000] for t in texts]
-                return onnx_emb.encode(truncated, batch_size=16).tolist()
+                truncated = [t[:1000] for t in texts]
+                vecs = onnx_emb.encode(truncated, batch_size=8).tolist()
+                import gc
+
+                gc.collect()
+                return vecs
 
         # 3. Local PyTorch sentence-transformers fallback
         st = get_sentence_transformer()

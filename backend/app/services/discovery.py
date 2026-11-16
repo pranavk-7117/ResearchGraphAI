@@ -100,9 +100,9 @@ class DiscoveryService:
         raw_candidates: list[RawCandidatePaper] = []
         per_query_limit = max(10, limit // len(queries) + 5)
 
-        # Fast parallel candidate retrieval across sources
+        # Fast parallel candidate retrieval across sources (bounded workers to prevent thread stack memory spikes on Render 512MB)
         tasks = []
-        with ThreadPoolExecutor(max_workers=min(9, len(queries) * 3)) as executor:
+        with ThreadPoolExecutor(max_workers=min(3, len(queries))) as executor:
             for q in queries:
                 tasks.append(executor.submit(self.openalex.search, q, limit=per_query_limit, year_min=year_min, year_max=year_max, oa_only=oa_only))
                 tasks.append(executor.submit(self.semantic_scholar.search, q, limit=per_query_limit, year_min=year_min, year_max=year_max, oa_only=oa_only))
