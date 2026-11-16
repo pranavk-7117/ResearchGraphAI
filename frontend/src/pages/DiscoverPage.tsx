@@ -52,14 +52,16 @@ export function DiscoverPage({
     const interval = setInterval(async () => {
       try {
         const updated = await api.jobs.get(activeJob.id);
-        setActiveJob(updated);
         if (updated.status === "completed" || updated.status === "completed_with_warnings") {
           clearInterval(interval);
+          setActiveJob(null);
           if (updated.type === "discovery") {
-            loadCandidates();
+            await loadCandidates();
           } else if (updated.type === "processing") {
             onProcessingComplete();
           }
+        } else {
+          setActiveJob(updated);
         }
       } catch {
         // ignore poll errors
@@ -78,13 +80,16 @@ export function DiscoverPage({
         api.discovery.getCandidates(project.id),
         api.discovery.completeness(project.id).catch(() => null),
       ]);
-      setCandidates(data);
+      setCandidates(data || []);
       setCompleteness(comp);
-      // Select all by default if none selected
+      // Select all by default if none explicitly selected
       const ids = new Set<number>();
-      data.forEach((p) => {
+      (data || []).forEach((p) => {
         if (p.selected) ids.add(p.id);
       });
+      if (ids.size === 0 && (data || []).length > 0) {
+        data.forEach((p) => ids.add(p.id));
+      }
       setSelectedIds(ids);
     } catch (err: any) {
       setError(err?.message || "Failed to load candidates.");
@@ -343,6 +348,41 @@ export function DiscoverPage({
         </article>
       )}
 
+      {/* Loading Indicator */}
+      {loading && candidates.length === 0 && (
+        <div style={{ padding: 40, textAlign: "center", color: "#64748b", background: "white", borderRadius: 8, border: "1px solid #e2e8f0", marginBottom: 20 }}>
+          <Compass size={36} color="#2563eb" style={{ margin: "0 auto 12px" }} />
+          <h3 style={{ margin: "0 0 6px", fontSize: 16, color: "#1e293b" }}>Loading Literature Candidates...</h3>
+          <p style={{ margin: 0, fontSize: 13, color: "#64748b" }}>Retrieving discovered papers and completeness metrics...</p>
+        </div>
+      )}
+
+      {/* Empty State */}
+      {!loading && !activeJob && candidates.length === 0 && (
+        <div style={{ padding: 48, textAlign: "center", background: "white", borderRadius: 8, border: "1px dashed #cbd5e1", marginBottom: 20 }}>
+          <FileText size={40} color="#94a3b8" style={{ margin: "0 auto 12px" }} />
+          <h3 style={{ margin: "0 0 6px", fontSize: 16, color: "#1e293b" }}>No Candidates Loaded</h3>
+          <p style={{ margin: "0 0 16px", fontSize: 13, color: "#64748b", maxWidth: 480, marginInline: "auto" }}>
+            Click <strong>"Discover Candidates"</strong> above to search scholarly sources, or reload to view previously retrieved candidates for this project.
+          </p>
+          <button
+            onClick={loadCandidates}
+            style={{
+              padding: "8px 18px",
+              background: "#2563eb",
+              color: "white",
+              border: "none",
+              borderRadius: 6,
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            Reload Candidates
+          </button>
+        </div>
+      )}
+
       {/* Candidate List Header & Action */}
       {candidates.length > 0 && (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
@@ -426,7 +466,7 @@ export function DiscoverPage({
                       Rank #{idx + 1}
                     </span>
                     <span style={{ fontSize: 11, fontWeight: 600, color: "#2563eb" }}>
-                      Score: {c.relevance_score.toFixed(3)}
+                      Score: {(c.relevance_score ?? 0).toFixed(3)}
                     </span>
                     {c.oa_pdf_url ? (
                       <span
