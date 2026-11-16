@@ -12,6 +12,7 @@ export function DashboardPage({
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeStats, setActiveStats] = useState<ProjectStats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [takingLong, setTakingLong] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [topicInput, setTopicInput] = useState("");
   const [creating, setCreating] = useState(false);
@@ -19,6 +20,18 @@ export function DashboardPage({
   useEffect(() => {
     loadProjects();
   }, []);
+
+  useEffect(() => {
+    let timer: any;
+    if (loading) {
+      timer = setTimeout(() => {
+        setTakingLong(true);
+      }, 3500);
+    } else {
+      setTakingLong(false);
+    }
+    return () => clearTimeout(timer);
+  }, [loading]);
 
   useEffect(() => {
     if (!activeProject) {
@@ -167,7 +180,53 @@ export function DashboardPage({
         </h2>
 
         {loading ? (
-          <p style={{ color: "#64748b" }}>Loading research projects...</p>
+          <div style={{ padding: 32, textAlign: "center", background: "white", borderRadius: 8, border: "1px solid #e2e8f0" }}>
+            <div style={{ display: "inline-block", width: 28, height: 28, border: "3px solid #cbd5e1", borderTopColor: "#2563eb", borderRadius: "50%", animation: "spin 1s linear infinite", marginBottom: 12 }} />
+            <p style={{ color: "#1e293b", fontWeight: 600, fontSize: 14, margin: "0 0 6px" }}>
+              Loading research projects...
+            </p>
+            {takingLong && (
+              <p style={{ color: "#64748b", fontSize: 12, margin: "0 auto", maxWidth: 460, lineHeight: 1.5 }}>
+                Connecting to backend instance on Render. Free-tier cloud instances automatically sleep during inactivity and take ~45–60 seconds to wake up on the first request.
+              </p>
+            )}
+            <div style={{ marginTop: 14 }}>
+              <button
+                onClick={loadProjects}
+                style={{
+                  padding: "6px 14px",
+                  background: "#f1f5f9",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: 6,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  color: "#334155",
+                  fontWeight: 500,
+                }}
+              >
+                Retry Connection
+              </button>
+            </div>
+          </div>
+        ) : error ? (
+          <div style={{ padding: 24, background: "#fee2e2", border: "1px solid #fecaca", borderRadius: 8, textAlign: "center" }}>
+            <p style={{ color: "#991b1b", fontWeight: 600, margin: "0 0 10px" }}>{error}</p>
+            <button
+              onClick={loadProjects}
+              style={{
+                padding: "8px 18px",
+                background: "#dc2626",
+                color: "white",
+                border: "none",
+                borderRadius: 6,
+                fontWeight: 600,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              Retry
+            </button>
+          </div>
         ) : projects.length === 0 ? (
           <article className="panel" style={{ padding: 32, textAlign: "center", color: "#64748b" }}>
             <BookOpen size={36} style={{ margin: "0 auto 12px", opacity: 0.5 }} />
