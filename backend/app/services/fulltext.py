@@ -26,7 +26,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB
-DEFAULT_TIMEOUT = 20.0  # 20 seconds
+DEFAULT_TIMEOUT = 8.0  # 8 seconds per source to keep multi-source cascade fast
 
 
 class FullTextResolver:
@@ -41,14 +41,17 @@ class FullTextResolver:
         self,
         client: httpx.Client,
         url: str,
-        retries: int = 2,
-        backoff_sec: float = 1.0,
+        retries: int = 1,
+        backoff_sec: float = 0.5,
     ) -> httpx.Response | None:
-        """Execute GET with up to 2 retries on 429 or 5xx."""
+        """Execute GET with bounded retry on 5xx/timeouts and fast-fail on 429."""
         for attempt in range(retries + 1):
             try:
                 resp = client.get(url)
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                if resp.status_code == 429:
+                    # Fast-fail on rate limit so cascade moves immediately to next source
+                    return resp
+                if resp.status_code in (500, 502, 503, 504) and attempt < retries:
                     time.sleep(backoff_sec * (2 ** attempt))
                     continue
                 return resp

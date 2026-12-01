@@ -244,7 +244,30 @@ class JobService:
         per_paper_results = dict(job.per_paper_results or {})
         warnings = list(job.warnings or [])
 
+        # Pre-fetch all Papers, existing PaperFacts, and existing chunk hashes in batch queries
+        # to eliminate N+1 remote DB round-trips during processing.
+        all_paper_ids = [pp.paper_id for pp in selected_project_papers]
+        papers_by_id: dict[int, models.Paper] = {
+            p.id: p
+            for p in db.query(models.Paper).filter(models.Paper.id.in_(all_paper_ids)).all()
+        }
+        facts_by_pid: dict[int, models.PaperFact] = {
+            f.paper_id: f
+            for f in db.query(models.PaperFact).filter(models.PaperFact.paper_id.in_(all_paper_ids)).all()
+        }
+        existing_chunk_hashes_by_pid: dict[int, set[str]] = {}
+        for pid_row, thash_row in (
+            db.query(models.PaperChunk.paper_id, models.PaperChunk.text_hash)
+            .filter(
+                models.PaperChunk.paper_id.in_(all_paper_ids),
+                models.PaperChunk.embedding_model == embedding_service.model_name,
+            )
+            .all()
+        ):
+            existing_chunk_hashes_by_pid.setdefault(pid_row, set()).add(thash_row)
+
         # Multi-source parallel full-text resolution cascade (E4)
+        # Skip downloading PDFs for papers that are already completed with stored chunks
         fulltext_resolver = FullTextResolver()
         pdf_cache: dict[int, tuple[bytes | None, str]] = {}
 
@@ -257,15 +280,19 @@ class JobService:
 
         papers_to_fetch = []
         for pp in selected_project_papers:
-            p_obj = db.query(models.Paper).filter(models.Paper.id == pp.paper_id).first()
-            if p_obj:
-                p_dict = {
-                    "doi": p_obj.doi,
-                    "title": p_obj.title,
-                    "url": p_obj.original_url,
-                    "oa_pdf_url": p_obj.oa_pdf_url,
-                }
-                papers_to_fetch.append((p_obj.id, p_dict, p_obj.oa_pdf_url))
+            p_obj = papers_by_id.get(pp.paper_id)
+            if not p_obj:
+                continue
+            already_chunked = bool(existing_chunk_hashes_by_pid.get(p_obj.id))
+            if pp.processing_status == "completed" and already_chunked:
+                continue
+            p_dict = {
+                "doi": p_obj.doi,
+                "title": p_obj.title,
+                "url": p_obj.original_url,
+                "oa_pdf_url": p_obj.oa_pdf_url,
+            }
+            papers_to_fetch.append((p_obj.id, p_dict, p_obj.oa_pdf_url))
 
         if papers_to_fetch:
             with ThreadPoolExecutor(max_workers=min(5, len(papers_to_fetch))) as pool:
@@ -283,7 +310,7 @@ class JobService:
         # Process each paper with isolation
         for idx, pp in enumerate(selected_project_papers, start=1):
             try:
-                paper = db.query(models.Paper).filter(models.Paper.id == pp.paper_id).first()
+                paper = papers_by_id.get(pp.paper_id)
                 if not paper:
                     continue
 
@@ -291,9 +318,10 @@ class JobService:
                 job.progress = round(0.1 + 0.6 * (idx / total_papers), 2)
                 db.commit()
 
+                existing_hashes = existing_chunk_hashes_by_pid.get(paper.id, set())
                 cached_entry = pdf_cache.get(paper.id)
                 pdf_bytes = cached_entry[0] if cached_entry else None
-                fulltext_note = cached_entry[1] if cached_entry else "abstract_only_no_source"
+                fulltext_note = cached_entry[1] if cached_entry else (pp.fulltext_note or "abstract_only_no_source")
                 pp.fulltext_note = fulltext_note
 
                 # Extract text & chunks
@@ -327,22 +355,15 @@ class JobService:
                     pp.abstract_only = not extracted.full_text_available
                     doc_row.pages = extracted.total_pages
 
-                    # Embed and save chunks idempotently
-                    chunk_texts = [c.text for c in extracted.chunks]
-                    if chunk_texts:
-                        vectors = embedding_service.embed_batch(chunk_texts)
-                        for c, vec in zip(extracted.chunks, vectors):
-                            existing_chunk = (
-                                db.query(models.PaperChunk)
-                                .filter(
-                                    models.PaperChunk.paper_id == paper.id,
-                                    models.PaperChunk.text_hash == c.text_hash,
-                                    models.PaperChunk.embedding_model == embedding_service.model_name,
-                                )
-                                .first()
-                            )
-                            if not existing_chunk:
-                                chunk_row = models.PaperChunk(
+                    # Embed and save only missing chunks (avoid re-embedding & N+1 SELECTs)
+                    missing_chunks = [c for c in extracted.chunks if c.text_hash not in existing_hashes]
+                    if missing_chunks:
+                        vectors = embedding_service.embed_batch([c.text for c in missing_chunks])
+                        new_chunk_rows = []
+                        for c, vec in zip(missing_chunks, vectors):
+                            existing_hashes.add(c.text_hash)
+                            new_chunk_rows.append(
+                                models.PaperChunk(
                                     paper_id=paper.id,
                                     page_start=c.page_start,
                                     page_end=c.page_end,
@@ -354,48 +375,38 @@ class JobService:
                                     embedding_model=embedding_service.model_name,
                                     embedding_version=embedding_service.version,
                                 )
-                                db.add(chunk_row)
-                else:
-                    # Abstract only chunking
+                            )
+                        db.add_all(new_chunk_rows)
+                elif not existing_hashes:
+                    # Abstract only chunking (only if paper has no stored chunks yet)
                     pp.abstract_only = True
                     abstract_text = paper.abstract or paper.title
                     import hashlib
                     thash = hashlib.sha256(abstract_text.encode("utf-8")).hexdigest()
-                    existing_chunk = (
-                        db.query(models.PaperChunk)
-                        .filter(
-                            models.PaperChunk.paper_id == paper.id,
-                            models.PaperChunk.text_hash == thash,
-                        )
-                        .first()
-                    )
-                    if not existing_chunk:
+                    if thash not in existing_hashes:
                         vec = embedding_service.embed(abstract_text)
-                        chunk_row = models.PaperChunk(
-                            paper_id=paper.id,
-                            page_start=1,
-                            page_end=1,
-                            section="Abstract",
-                            chunk_index=0,
-                            text=abstract_text,
-                            text_hash=thash,
-                            embedding=vec,
-                            embedding_model=embedding_service.model_name,
-                            embedding_version=embedding_service.version,
+                        existing_hashes.add(thash)
+                        db.add(
+                            models.PaperChunk(
+                                paper_id=paper.id,
+                                page_start=1,
+                                page_end=1,
+                                section="Abstract",
+                                chunk_index=0,
+                                text=abstract_text,
+                                text_hash=thash,
+                                embedding=vec,
+                                embedding_model=embedding_service.model_name,
+                                embedding_version=embedding_service.version,
+                            )
                         )
-                        db.add(chunk_row)
 
                 # Extract structured facts idempotently (retry if previous attempt errored or was unconfigured)
-                existing_fact = (
-                    db.query(models.PaperFact)
-                    .filter(models.PaperFact.paper_id == paper.id)
-                    .first()
-                )
+                existing_fact = facts_by_pid.get(paper.id)
                 if not existing_fact or existing_fact.extraction_model in ("error", "unconfigured"):
                     pp.processing_status = "extracting_facts"
                     db.commit()
                     fact_service.extract_paper_facts(db, paper_id=paper.id, project_id=project.id)
-                    time.sleep(0.8)
 
                 pp.processing_status = "completed"
                 per_paper_results[str(paper.id)] = {"status": "success", "abstract_only": pp.abstract_only}

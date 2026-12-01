@@ -81,10 +81,12 @@ class OnnxMiniLMEmbedder:
             all_vecs.append((pooled / norms).astype(np.float32))
 
             del encs, input_ids, attention_mask, feed, token_emb, mask_exp, summed, counts, pooled, norms
-            gc.collect()
+            if len(texts) > batch_size:
+                gc.collect()
 
         res = np.vstack(all_vecs)
-        gc.collect()
+        if len(texts) > batch_size:
+            gc.collect()
         return res
 
 
@@ -153,9 +155,9 @@ class EmbeddingService:
             if onnx_emb is not None:
                 truncated = [t[:1000] for t in texts]
                 vecs = onnx_emb.encode(truncated, batch_size=8).tolist()
-                import gc
-
-                gc.collect()
+                if len(texts) > 8:
+                    import gc
+                    gc.collect()
                 return vecs
 
         # 3. Local PyTorch sentence-transformers fallback
