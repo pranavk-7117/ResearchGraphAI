@@ -265,7 +265,7 @@ class CompareService:
         uploaded_text = f"{extracted.title or ''}. {extracted.abstract or ''}".strip()
         uploaded_vector = self.embeddings.embed(uploaded_text)
 
-        corpus_vectors = get_paper_embeddings(db, paper_ids)
+        corpus_vectors = get_paper_embeddings(db, corpus_papers)
         corpus_refs_rows = (
             db.query(models.PaperReference.citing_paper_id, models.PaperReference.raw_reference)
             .filter(models.PaperReference.citing_paper_id.in_(paper_ids))

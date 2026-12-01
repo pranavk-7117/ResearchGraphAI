@@ -227,7 +227,7 @@ def get_paper_embeddings(
 
     if not papers:
         return {}
-    paper_ids = [p.id for p in papers]
+    paper_ids = [p if isinstance(p, int) else p.id for p in papers]
     rows = (
         db.query(models.PaperChunk.paper_id, models.PaperChunk.embedding)
         .filter(models.PaperChunk.paper_id.in_(paper_ids))
@@ -243,10 +243,11 @@ def get_paper_embeddings(
     result: dict[int, list[float]] = {}
     missing_papers = []
     for p in papers:
-        vecs = grouped.get(p.id)
+        pid = p if isinstance(p, int) else p.id
+        vecs = grouped.get(pid)
         if vecs:
-            result[p.id] = l2_normalize_vector(np.mean(vecs, axis=0))
-        elif embed_missing and (p.abstract or p.title):
+            result[pid] = l2_normalize_vector(np.mean(vecs, axis=0))
+        elif embed_missing and not isinstance(p, int) and (p.abstract or p.title):
             missing_papers.append(p)
 
     if missing_papers:
