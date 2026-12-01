@@ -170,22 +170,28 @@ class GapsService:
                 continue
 
             for signal_type, field_obj in (("limitation", f.limitations), ("future_work", f.future_work)):
-                if not isinstance(field_obj, dict):
-                    continue
-                val = field_obj.get("value")
-                if not val:
-                    continue
-                evidence_signals.append({
-                    "paper_id": p.id,
-                    "title": p.title,
-                    "year": p.year,
-                    "type": signal_type,
-                    "text": val,
-                    "quote": field_obj.get("quote") or "",
-                    "page": field_obj.get("page") or 1,
-                    "chunk_id": field_obj.get("chunk_id"),
-                    "verified": bool(field_obj.get("verified", False)),
-                })
+                items = (
+                    field_obj
+                    if isinstance(field_obj, list)
+                    else ([field_obj] if isinstance(field_obj, dict) else [])
+                )
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    val = item.get("value")
+                    if not val:
+                        continue
+                    evidence_signals.append({
+                        "paper_id": p.id,
+                        "title": p.title,
+                        "year": p.year,
+                        "type": signal_type,
+                        "text": val,
+                        "quote": item.get("quote") or "",
+                        "page": item.get("page") or 1,
+                        "chunk_id": item.get("chunk_id"),
+                        "verified": bool(item.get("verified", False)),
+                    })
 
         # Step 1: Bipartite Method x Task/Dataset matrix voids
         fact_rows = [

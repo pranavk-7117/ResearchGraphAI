@@ -257,7 +257,7 @@ class ChatService:
                 + "- Review the cited passages directly."
             )
 
-        raw_answer = re.sub(r"【(\d+(?:\s*,\s*\d+)*)】", r"[\1]", raw_answer)
+        raw_answer = re.sub(r"【(\d+(?:\s*,\s*\d+)*)(?:†[^】]*)?】", r"[\1]", raw_answer)
         used_citations: list[dict[str, Any]] = []
         for idx, p in enumerate(retrieved_passages, start=1):
             if f"[{idx}]" in raw_answer or re.search(rf"\[[^\]]*\b{idx}\b[^\]]*\]", raw_answer):

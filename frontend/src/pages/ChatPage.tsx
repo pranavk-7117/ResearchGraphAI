@@ -8,6 +8,185 @@ type Message = {
   citations?: ChatCitation[];
 };
 
+function renderInlineFormatted(
+  line: string,
+  citations: ChatCitation[] | undefined,
+  onSelectCitation: (c: ChatCitation) => void
+) {
+  // Normalize any legacy【2†L1-L4】markers into [2]
+  const normalized = line.replace(/【(\d+(?:\s*,\s*\d+)*)(?:†[^】]*)?】/g, "[$1]");
+  const tokens = normalized.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[\d+(?:\s*,\s*\d+)*\])/g);
+
+  return tokens.map((tok, i) => {
+    if (!tok) return null;
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return <strong key={i} style={{ color: "#0f172a" }}>{tok.slice(2, -2)}</strong>;
+    }
+    if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      return <em key={i}>{tok.slice(1, -1)}</em>;
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code key={i} style={{ background: "#e2e8f0", padding: "1px 5px", borderRadius: 4, fontSize: "0.9em" }}>
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    const citMatch = tok.match(/^\[(\d+(?:\s*,\s*\d+)*)\]$/);
+    if (citMatch) {
+      const nums = citMatch[1].split(",").map((n) => n.trim());
+      return (
+        <span key={i} style={{ display: "inline-flex", gap: 3, verticalAlign: "baseline", marginLeft: 2, marginRight: 2 }}>
+          {nums.map((num) => {
+            const refStr = `[${num}]`;
+            const matched = citations?.find((c) => c.ref === refStr);
+            if (matched) {
+              return (
+                <button
+                  key={num}
+                  type="button"
+                  onClick={() => onSelectCitation(matched)}
+                  title={`${matched.title} (p. ${matched.page || 1})`}
+                  style={{
+                    background: "#dbeafe",
+                    color: "#1d4ed8",
+                    border: "1px solid #93c5fd",
+                    borderRadius: 4,
+                    padding: "0px 5px",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {refStr}
+                </button>
+              );
+            }
+            return (
+              <span
+                key={num}
+                style={{
+                  background: "#e2e8f0",
+                  color: "#475569",
+                  borderRadius: 4,
+                  padding: "0px 5px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                {refStr}
+              </span>
+            );
+          })}
+        </span>
+      );
+    }
+    return <span key={i}>{tok}</span>;
+  });
+}
+
+function AssistantMarkdown({
+  text,
+  citations,
+  onSelectCitation,
+}: {
+  text: string;
+  citations?: ChatCitation[];
+  onSelectCitation: (c: ChatCitation) => void;
+}) {
+  const lines = text.split(/\r?\n/);
+  const blocks: React.ReactNode[] = [];
+  let listItems: { ordered: boolean; content: string }[] = [];
+
+  const flushList = (keyPrefix: string) => {
+    if (listItems.length === 0) return;
+    const isOrdered = listItems[0].ordered;
+    const Tag = isOrdered ? "ol" : "ul";
+    blocks.push(
+      <Tag
+        key={`${keyPrefix}-list`}
+        style={{
+          margin: "6px 0 10px",
+          paddingLeft: 20,
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        {listItems.map((item, idx) => (
+          <li key={idx} style={{ lineHeight: 1.6 }}>
+            {renderInlineFormatted(item.content, citations, onSelectCitation)}
+          </li>
+        ))}
+      </Tag>
+    );
+    listItems = [];
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList(`b-${idx}`);
+      return;
+    }
+
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList(`b-${idx}`);
+      const title = headingMatch[2];
+      const badgeColor =
+        title.toLowerCase().includes("evidence")
+          ? "#1d4ed8"
+          : title.toLowerCase().includes("interpretation")
+          ? "#7c3aed"
+          : title.toLowerCase().includes("suggestion")
+          ? "#059669"
+          : "#0f172a";
+      blocks.push(
+        <h4
+          key={`h-${idx}`}
+          style={{
+            margin: blocks.length === 0 ? "0 0 8px" : "14px 0 8px",
+            paddingBottom: 4,
+            borderBottom: "1px solid #e2e8f0",
+            fontSize: 14,
+            fontWeight: 700,
+            color: badgeColor,
+          }}
+        >
+          {title}
+        </h4>
+      );
+      return;
+    }
+
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      if (listItems.length > 0 && listItems[0].ordered) flushList(`b-${idx}`);
+      listItems.push({ ordered: false, content: bulletMatch[1] });
+      return;
+    }
+
+    const orderedMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (orderedMatch) {
+      if (listItems.length > 0 && !listItems[0].ordered) flushList(`b-${idx}`);
+      listItems.push({ ordered: true, content: orderedMatch[1] });
+      return;
+    }
+
+    flushList(`b-${idx}`);
+    blocks.push(
+      <p key={`p-${idx}`} style={{ margin: "0 0 8px", lineHeight: 1.65 }}>
+        {renderInlineFormatted(line, citations, onSelectCitation)}
+      </p>
+    );
+  });
+
+  flushList("end");
+  return <div>{blocks}</div>;
+}
+
 export function ChatPage({ project }: { project: Project | null }) {
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
@@ -196,7 +375,15 @@ export function ChatPage({ project }: { project: Project | null }) {
                     lineHeight: 1.6,
                   }}
                 >
-                  <div style={{ whiteSpace: "pre-line" }}>{m.text}</div>
+                  {m.role === "assistant" ? (
+                    <AssistantMarkdown
+                      text={m.text}
+                      citations={m.citations}
+                      onSelectCitation={setSelectedCitation}
+                    />
+                  ) : (
+                    <div style={{ whiteSpace: "pre-line" }}>{m.text}</div>
+                  )}
 
                   {/* Clickable Citations Footer */}
                   {m.citations && m.citations.length > 0 && (
