@@ -1083,17 +1083,23 @@ async def upload_and_compare(
     pdf_service = PDFProcessingService()
     extracted = pdf_service.process_pdf_bytes(content)
 
-    doc_row = models.PaperDocument(
-        project_id=project.id,
-        storage_path=storage_path,
-        sha256=sha256_hash,
-        pages=extracted.total_pages,
-        bytes=file_size,
-        source="uploaded",
+    doc_row = (
+        db.query(models.PaperDocument)
+        .filter(models.PaperDocument.sha256 == sha256_hash)
+        .first()
     )
-    db.add(doc_row)
-    db.commit()
-    db.refresh(doc_row)
+    if not doc_row:
+        doc_row = models.PaperDocument(
+            project_id=project.id,
+            storage_path=storage_path,
+            sha256=sha256_hash,
+            pages=extracted.total_pages,
+            bytes=file_size,
+            source="uploaded",
+        )
+        db.add(doc_row)
+        db.commit()
+        db.refresh(doc_row)
 
     compare_service = CompareService()
     analysis = compare_service.compare_uploaded_paper(
