@@ -355,51 +355,73 @@ class JobService:
                     pp.abstract_only = not extracted.full_text_available
                     doc_row.pages = extracted.total_pages
 
-                    # Embed and save only missing chunks (avoid re-embedding & N+1 SELECTs)
-                    missing_chunks = [c for c in extracted.chunks if c.text_hash not in existing_hashes]
+                    # Embed and save only unique missing chunks (avoid re-embedding, intra-PDF dupes & N+1 SELECTs)
+                    missing_chunks = []
+                    for c in extracted.chunks:
+                        if c.text_hash not in existing_hashes:
+                            existing_hashes.add(c.text_hash)
+                            missing_chunks.append(c)
+
                     if missing_chunks:
                         vectors = embedding_service.embed_batch([c.text for c in missing_chunks])
-                        new_chunk_rows = []
-                        for c, vec in zip(missing_chunks, vectors):
-                            existing_hashes.add(c.text_hash)
-                            new_chunk_rows.append(
-                                models.PaperChunk(
-                                    paper_id=paper.id,
-                                    page_start=c.page_start,
-                                    page_end=c.page_end,
-                                    section=c.section,
-                                    chunk_index=c.chunk_index,
-                                    text=c.text,
-                                    text_hash=c.text_hash,
-                                    embedding=vec,
-                                    embedding_model=embedding_service.model_name,
-                                    embedding_version=embedding_service.version,
-                                )
+                        chunk_dicts = [
+                            {
+                                "paper_id": paper.id,
+                                "page_start": c.page_start,
+                                "page_end": c.page_end,
+                                "section": c.section,
+                                "chunk_index": c.chunk_index,
+                                "text": c.text.replace("\x00", ""),
+                                "text_hash": c.text_hash,
+                                "embedding": vec,
+                                "embedding_model": embedding_service.model_name,
+                                "embedding_version": embedding_service.version,
+                            }
+                            for c, vec in zip(missing_chunks, vectors)
+                        ]
+                        if db.bind and db.bind.dialect.name == "postgresql":
+                            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                            stmt = (
+                                pg_insert(models.PaperChunk)
+                                .values(chunk_dicts)
+                                .on_conflict_do_nothing(constraint="uq_paper_chunks_idempotent")
                             )
-                        db.add_all(new_chunk_rows)
+                            db.execute(stmt)
+                        else:
+                            db.add_all([models.PaperChunk(**d) for d in chunk_dicts])
                 elif not existing_hashes:
                     # Abstract only chunking (only if paper has no stored chunks yet)
                     pp.abstract_only = True
-                    abstract_text = paper.abstract or paper.title
+                    abstract_text = (paper.abstract or paper.title or "").replace("\x00", "")
                     import hashlib
                     thash = hashlib.sha256(abstract_text.encode("utf-8")).hexdigest()
                     if thash not in existing_hashes:
                         vec = embedding_service.embed(abstract_text)
                         existing_hashes.add(thash)
-                        db.add(
-                            models.PaperChunk(
-                                paper_id=paper.id,
-                                page_start=1,
-                                page_end=1,
-                                section="Abstract",
-                                chunk_index=0,
-                                text=abstract_text,
-                                text_hash=thash,
-                                embedding=vec,
-                                embedding_model=embedding_service.model_name,
-                                embedding_version=embedding_service.version,
+                        chunk_dict = {
+                            "paper_id": paper.id,
+                            "page_start": 1,
+                            "page_end": 1,
+                            "section": "Abstract",
+                            "chunk_index": 0,
+                            "text": abstract_text,
+                            "text_hash": thash,
+                            "embedding": vec,
+                            "embedding_model": embedding_service.model_name,
+                            "embedding_version": embedding_service.version,
+                        }
+                        if db.bind and db.bind.dialect.name == "postgresql":
+                            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                            stmt = (
+                                pg_insert(models.PaperChunk)
+                                .values([chunk_dict])
+                                .on_conflict_do_nothing(constraint="uq_paper_chunks_idempotent")
                             )
-                        )
+                            db.execute(stmt)
+                        else:
+                            db.add(models.PaperChunk(**chunk_dict))
 
                 # Extract structured facts idempotently (retry if previous attempt errored or was unconfigured)
                 existing_fact = facts_by_pid.get(paper.id)

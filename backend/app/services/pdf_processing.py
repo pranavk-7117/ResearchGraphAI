@@ -77,7 +77,7 @@ class PDFProcessingService:
 
         for page_idx in range(total_pages):
             page = doc[page_idx]
-            text = page.get_text("text") or ""
+            text = (page.get_text("text") or "").replace("\x00", "")
             total_extracted_chars += len(" ".join(text.split()))
             pages_text.append((page_idx + 1, text))
 
